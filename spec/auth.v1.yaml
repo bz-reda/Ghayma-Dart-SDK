@@ -98,12 +98,20 @@ paths:
                   value:
                     error: 'invalid request: email and password (min 8 chars) required'
         '403':
-          description: The app has reached the user cap of its capacity bracket.
+          description: |
+            The app has turned public sign-up off (`signup_disabled`; checked after
+            the per-IP rate limits and before the address is looked up, its own rate
+            limit counted or any email sent), or it has reached the user cap of its
+            capacity bracket.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
               examples:
+                signup_disabled:
+                  value:
+                    error: sign-up is disabled for this app
+                    code: signup_disabled
                 forbidden:
                   value:
                     error: user limit reached for this auth app; the app owner must upgrade its capacity bracket
@@ -208,7 +216,9 @@ paths:
                   value:
                     error: invalid email or password
         '403':
-          description: The account is disabled, or the app requires a verified email.
+          description: |
+            The password is right but the account is disabled, or the app requires a
+            verified email. A wrong password on a disabled account answers 401.
           content:
             application/json:
               schema:
@@ -493,6 +503,8 @@ paths:
                     error: missing or invalid Authorization header
         '403':
           $ref: '#/components/responses/AccountDisabled'
+        '429':
+          $ref: '#/components/responses/RateLimited'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -551,6 +563,8 @@ paths:
                     error: missing or invalid Authorization header
         '403':
           $ref: '#/components/responses/AccountDisabled'
+        '429':
+          $ref: '#/components/responses/RateLimited'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -750,8 +764,13 @@ paths:
       operationId: verifyEmail
       summary: Confirm an email address from the emailed link.
       description: |
-        Renders an HTML page rather than redirecting. The token is single-use, so a
-        second visit renders the invalid-link page. Not an SDK call.
+        Renders an HTML page rather than redirecting. Each emailed link works for 24
+        hours, and a resend keeps the earlier ones valid. The first visit verifies the
+        address and ends every session of the account, as a password reset does, so
+        the user signs in again. A later visit, with that link or another one still on
+        record, renders the already-verified page and changes nothing. Expired links
+        leave the record at the next resend, or when opened before the address is
+        verified. Not an SDK call.
       parameters:
         - name: token
           in: query
@@ -761,7 +780,7 @@ paths:
             type: string
       responses:
         '200':
-          description: The address is verified.
+          description: The address is verified, by this visit or an earlier one.
           content:
             text/html:
               schema:
@@ -771,8 +790,8 @@ paths:
                   value: "<!DOCTYPE html>\n<html><head><title>Email Verified!</title></head>...</html>"
         '400':
           description: |
-            No token at all (a JSON error), or a token that is unknown, expired or
-            already used (an HTML error page).
+            No token at all (a JSON error), or a token that is unknown, or that has
+            expired while the address is still unverified (an HTML error page).
           content:
             application/json:
               schema:
@@ -799,7 +818,8 @@ paths:
       summary: Send the verification email again.
       description: |
         Public — no access token. Answers 200 whether or not the address is
-        registered, and sends nothing when it is already verified.
+        registered. Sends nothing when the address is already verified, or when
+        the app does not require email verification.
       parameters:
         - $ref: '#/components/parameters/serverKey'
         - $ref: '#/components/parameters/clientIP'
@@ -813,7 +833,7 @@ paths:
               email: user@example.com
       responses:
         '200':
-          description: Accepted; an email was sent if one was needed.
+          description: Accepted; an email was sent if the app requires verification and the address is unverified.
           content:
             application/json:
               schema:
@@ -1298,6 +1318,8 @@ paths:
                     error: missing or invalid Authorization header
         '403':
           $ref: '#/components/responses/AccountDisabled'
+        '429':
+          $ref: '#/components/responses/RateLimited'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -1356,6 +1378,8 @@ paths:
                     error: missing or invalid Authorization header
         '403':
           $ref: '#/components/responses/AccountDisabled'
+        '429':
+          $ref: '#/components/responses/RateLimited'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -1368,13 +1392,16 @@ paths:
       summary: Start Google sign-in.
       description: |
         Redirects the browser to Google. The provider must be enabled for the app and
-        `redirect_uri` must match one of the app's allowed origins. The service comes
-        back to GET /callback/google and from there to `redirect_uri`.
+        `redirect_uri` must be on one of the app's allowed origins: a site of the app's
+        project (https), http://localhost or http://127.0.0.1 on any port, or an origin
+        listed in the app's allowed_origins (a custom app scheme only when listed
+        exactly). The service comes back to GET /callback/google and from there to
+        `redirect_uri`.
       parameters:
         - name: redirect_uri
           in: query
           required: true
-          description: Where to send the browser once sign-in finishes. Must match an allowed origin of the app.
+          description: Where to send the browser once sign-in finishes. Must be on a site of the app's project, localhost, or an origin listed in allowed_origins.
           schema:
             type: string
             example: https://app.example.com/auth/callback
@@ -1429,12 +1456,12 @@ paths:
       summary: Start GitHub sign-in.
       description: |
         Same shape as Google sign-in. The provider must be enabled for the app and
-        `redirect_uri` must match one of the app's allowed origins.
+        `redirect_uri` must be on one of the app's allowed origins (see Google sign-in).
       parameters:
         - name: redirect_uri
           in: query
           required: true
-          description: Where to send the browser once sign-in finishes. Must match an allowed origin of the app.
+          description: Where to send the browser once sign-in finishes. Must be on a site of the app's project, localhost, or an origin listed in allowed_origins.
           schema:
             type: string
             example: https://app.example.com/auth/callback
@@ -1502,7 +1529,13 @@ paths:
         /oauth/exchange. An email the provider has not verified is refused with an
         error redirect. A provider sign-in that matches a password account whose
         email was never verified takes that account over: the password is removed
-        and its sessions end, and the email counts as verified.
+        and its sessions end, and the email counts as verified. The first provider
+        sign-in into a password account whose email is verified links the identity
+        and keeps the password, but ends every other session of the account and
+        emails the address that a password also exists.
+        When the app has turned public sign-up off, a sign-in that would create an
+        account is refused with `error=sign-up is disabled for this app`; existing
+        users sign in as usual.
       x-internal: true
       parameters:
         - name: code
@@ -1551,7 +1584,8 @@ paths:
       summary: Provider callback for GitHub sign-in.
       description: |
         Called by GitHub, never by an app. Same redirect contract as the Google
-        callback, including the fragment shape and the `#error=…` failure path.
+        callback, including the fragment shape, the `#error=…` failure path and the
+        refusal of a new account when the app has turned public sign-up off.
       x-internal: true
       parameters:
         - name: code
@@ -1698,7 +1732,9 @@ paths:
         For native sign-in on iOS and Android, where the platform hands the app an ID
         token and no browser is involved. Like the browser callbacks, a sign-in that
         matches a password account whose email was never verified takes that account
-        over: the password is removed and its sessions end. The token is verified against the provider's
+        over: the password is removed and its sessions end; the first sign-in into a
+        verified password account keeps the password but ends its other sessions and
+        emails the address. The token is verified against the provider's
         JWKS and against the app's registered client ids — its web client id plus the
         native client ids configured in the console. `nonce`, when sent, must match the
         token's claim.
@@ -1783,7 +1819,7 @@ paths:
                     error: invalid id token
                     code: invalid_token
         '403':
-          description: The app is at the user cap of its capacity bracket, the account is disabled, or Google has not verified the account's email address.
+          description: The app has turned public sign-up off and the identity has no account yet (`signup_disabled`), the app is at the user cap of its capacity bracket, the account is disabled, or Google has not verified the account's email address.
           content:
             application/json:
               schema:
@@ -1799,6 +1835,10 @@ paths:
                   value:
                     error: Your Google account's email address is not verified
                     code: email_not_verified
+                signup_disabled:
+                  value:
+                    error: sign-up is disabled for this app
+                    code: signup_disabled
         '429':
           $ref: '#/components/responses/RateLimited'
         '404':
